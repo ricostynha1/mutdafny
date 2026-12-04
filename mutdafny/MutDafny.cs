@@ -31,6 +31,13 @@ public class MutDafny : PluginConfiguration
         else if (args[0] == "mut" && args.Length >= 2) {
             _mutate = true;
             ParseMutArguments(args);
+        }
+        else if (args[0] == "mut-member" && args.Length >= 5) {
+            // mut-member <uri or -> <member or Container.member> <pos> <op> [arg]
+            _mutate = true;
+            Visitor.Visitor.OnlyUri = args[1] == "-" ? "" : args[1];
+            Visitor.Visitor.OnlyMember = args[2];
+            ParseMutArguments(args[2..]);
         } else if (args[0] == "analyze") {
             _analyze = true;
             if (args.Length == 1) return;
@@ -213,12 +220,37 @@ public class MutantGenerator(int numMutations, string mutationTargetPos, string 
         }
     }
     
+    private static MemberDecl? FindMember(ModuleDefinition module) {
+        var withMembers = new List<TopLevelDeclWithMembers>();
+        if (module.DefaultClass != null) withMembers.Add(module.DefaultClass);
+        foreach (var decl in module.SourceDecls) {
+            if (decl is LiteralModuleDecl litModuleDecl) {
+                var found = FindMember(litModuleDecl.ModuleDef);
+                if (found != null) return found;
+            }
+            if (decl is TopLevelDeclWithMembers declWithMembers) withMembers.Add(declWithMembers);
+        }
+        foreach (var decl in withMembers)
+            foreach (var member in decl.Members)
+                if (!member.IsGhost && Visitor.Visitor.IsOnlyMember(member, decl)) return member;
+        return null;
+    }
+
     private void StoreProgram(Program program) {
         if (!_generatedAllMutations) return;
         
         var stringWriter = new StringWriter();
         var printer = new Printer(stringWriter, program.Options, PrintModes.Serialization);
-        printer.PrintProgram(program, false);
+        if (Visitor.Visitor.OnlyMember != "") {
+            // mut-member mode: print only the mutated member, and nothing when no mutation was applied
+            var member = NumMutations > 0 ? FindMember(program.DefaultModuleDef) : null;
+            if (member == null) return;
+            if (member is Method method) printer.PrintMethod(method, 0, false);
+            else if (member is Function function) printer.PrintFunction(function, 0, false);
+            else return;
+        } else {
+            printer.PrintProgram(program, false);
+        }
         var programText = stringWriter.ToString();
 
         var filename = Path.GetFileNameWithoutExtension(program.Name);

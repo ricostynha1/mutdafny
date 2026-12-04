@@ -19,6 +19,17 @@ public class Visitor
     private readonly Dictionary<Type, Action<Expression>> _expressionHandlers;
     protected readonly string MutationTargetPos;
     protected readonly ErrorReporter Reporter;
+
+    // when set (mut-member mode), mutation targets are only searched in this member of this file
+    public static string OnlyUri { get; set; } = "";
+    public static string OnlyMember { get; set; } = "";
+
+    public static bool IsOnlyMember(MemberDecl member, TopLevelDecl container) {
+        if (OnlyMember == "") return true;
+        var name = OnlyMember.Contains('.') ? $"{container.Name}.{member.Name}" : member.Name;
+        if (name != OnlyMember) return false;
+        return OnlyUri == "" || (member.Origin.Uri?.LocalPath?.Contains(OnlyUri) ?? false);
+    }
     
     protected Visitor(string mutationTargetPos, ErrorReporter reporter)
     {
@@ -130,7 +141,9 @@ public class Visitor
             if (decl is TopLevelDeclWithMembers declWithMembers) { // includes class, trait, datatype, etc.
                 HandleMemberDecls(declWithMembers);   
             }
-            if (decl is IteratorDecl itDecl) {
+            if (OnlyMember != "") {
+                // only members are searched in mut-member mode
+            } else if (decl is IteratorDecl itDecl) {
                 HandleBlock(itDecl.Body);
             } else if (decl is NewtypeDecl newTpDecl) {
                 HandleExpression(newTpDecl.Constraint);
@@ -148,6 +161,7 @@ public class Visitor
     protected virtual void HandleMemberDecls(TopLevelDeclWithMembers decl) {
         foreach (var member in decl.Members) {
             if (member.IsGhost) continue; // only searches for mutation targets in non-ghost constructs
+            if (!IsOnlyMember(member, decl)) continue;
             
             // only visit members that may contain the mutation target
             if (!IsWorthVisiting(member.StartToken.pos, member.EndToken.pos)) continue;
