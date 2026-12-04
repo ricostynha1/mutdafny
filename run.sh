@@ -13,6 +13,9 @@
 #   [--line <the specific line of the program to mutate, e.g., 3 (none by default)>]
 #   [--range <the specific range of positions of the program to mutate, e.g., 150-300 (none by default)>]
 #   [--operators <comma-separated operator codes to restrict scanning to, e.g., AOR,ROR,LVR (all operators by default)>]
+#   [--uri <a suffix of the path of the file that holds the method, for multi-file programs (none by default)>]
+#   [--dafny_options <extra Dafny options, space separated in one argument (none by default)>]
+#   [--target_only <yes: mutate and print only the --method member, and verify only it (no by default)>]
 #   [--num_mutations <the number of mutations to apply to the input program, e.g., 1 (by default)>]
 #   [--run_dir <the directory where the script should be run, e.g., $SCRIPT_DIR (by deafult)>]
 #   [--output_dir <the directory where the mutants will be stores, e.g., $SCRIPT_DIR (by deafult)>]
@@ -34,6 +37,9 @@ USAGE="Usage: ${BASH_SOURCE[0]}
    [--line <the specific line of the program to mutate, e.g., 3 (none by default)>]
    [--range <the specific range of positions of the program to mutate, e.g., 150-300 (none by default)>]
    [--operators <comma-separated operator codes to restrict scanning to, e.g., AOR,ROR,LVR (all operators by default)>]
+   [--uri <a suffix of the path of the file that holds the method, for multi-file programs (none by default)>]
+   [--dafny_options <extra Dafny options, space separated in one argument (none by default)>]
+   [--target_only <yes: mutate and print only the --method member, and verify only it (no by default)>]
    [--num_mutations <the number of mutations to apply to the input program, e.g., 1 (by default)>]
    [--run_dir <the directory where the script should be run, e.g., ./ (by deafult)>]
    [--output_dir <the directory where the mutants will be stores, e.g., $SCRIPT_DIR (by deafult)>]
@@ -56,6 +62,9 @@ METHOD=""
 LINE=""
 RANGE=""
 OPERATORS=""
+URI=""
+DAFNY_OPTIONS=""
+TARGET_ONLY="no"
 NUM_MUTS=1
 RUN_DIR="$SCRIPT_DIR"
 OUT_DIR="$SCRIPT_DIR/mutants"
@@ -70,6 +79,15 @@ while [[ "$1" = --* ]]; do
       shift;;
     (--range)
       RANGE=$1;
+      shift;;
+    (--uri)
+      URI=$1;
+      shift;;
+    (--dafny_options)
+      DAFNY_OPTIONS=$1;
+      shift;;
+    (--target_only)
+      TARGET_ONLY=$1;
       shift;;
     (--operators)
       OPERATORS=$(echo "$1" | tr ',' ' ');
@@ -105,6 +123,29 @@ mkdir -p "$OUT_DIR/invalid"
 
 # ------------------------------------------------------------------------------ MutDafny utils
 
+DAFNY_DLL="${MUTDAFNY_DAFNY_DLL:-$SCRIPT_DIR/dafny/Binaries/Dafny.dll}"
+Z3="${MUTDAFNY_Z3:-$SCRIPT_DIR/dafny/Binaries/z3}"
+PLUGIN_DLL="${MUTDAFNY_PLUGIN_DLL:-$SCRIPT_DIR/mutdafny/bin/Debug/net8.0/mutdafny.dll}"
+
+if [[ $TARGET_ONLY == "yes" ]] && [[ -z $METHOD ]]; then
+  die "--target_only yes needs --method"
+fi
+
+# runs Dafny's verify on the program with the given plugin arguments
+dafny_run() {
+    local IFS=' '
+    local opts=()
+    read -r -a opts <<< "$DAFNY_OPTIONS"
+    if echo "$PROGRAM" | grep -q "aws-encryption-sdk"; then
+        opts+=("--function-syntax:3")
+    fi
+    if [[ $TARGET_ONLY == "yes" ]]; then
+        opts+=("--filter-symbol=$METHOD.")
+    fi
+    dotnet "$DAFNY_DLL" verify "$PROGRAM" --solver-path "$Z3" --allow-warnings "${opts[@]}" \
+        --plugin "$PLUGIN_DLL","$1"
+}
+
 get_scan_program() {
     uri=""
     if echo "$PROGRAM" | grep -q "aws-encryption-sdk"; then
@@ -112,10 +153,16 @@ get_scan_program() {
     elif echo "$PROGRAM" | grep -q "evm-dafny"; then
         uri=$(echo $PROGRAM | sed "s|.*/evm-dafny/||")
     fi
+    if [[ -n $URI ]]; then
+        uri=$URI
+    fi
 
     scan_arg=""
     if [[ -n $METHOD ]]; then
-        scan_arg="method:$METHOD"
+        scan_arg="method:${METHOD##*.}"
+    fi
+    if [[ -n $URI ]]; then
+        scan_arg="$scan_arg uri:$URI"
     fi
     if [[ -n $RANGE ]]; then
         scan_arg="$scan_arg range:$RANGE"
@@ -135,15 +182,7 @@ scan_program() {
     echo Scanning $PROGRAM for mutation targets
 
     scan_arg=$(get_scan_program)
-    if echo "$PROGRAM" | grep -q "aws-encryption-sdk"; then
-        dotnet "$SCRIPT_DIR/dafny/Binaries/Dafny.dll" verify $PROGRAM \
-        --solver-path "$SCRIPT_DIR/dafny/Binaries/z3" --allow-warnings --function-syntax:3 \
-        --plugin "$SCRIPT_DIR/mutdafny/bin/Debug/net8.0/mutdafny.dll","scan $scan_arg" > /dev/null
-    else
-        dotnet "$SCRIPT_DIR/dafny/Binaries/Dafny.dll" verify $PROGRAM \
-        --solver-path "$SCRIPT_DIR/dafny/Binaries/z3" --allow-warnings \
-        --plugin "$SCRIPT_DIR/mutdafny/bin/Debug/net8.0/mutdafny.dll","scan $scan_arg" > /dev/null
-    fi
+    dafny_run "scan $scan_arg" > /dev/null
 }
 
 single_mutation() {
@@ -156,24 +195,17 @@ single_mutation() {
         echo Mutating position $pos: operator $op, argument $arg
     fi
 
-    output=""
-    if echo "$PROGRAM" | grep -q "aws-encryption-sdk"; then
-        output=$(dotnet "$SCRIPT_DIR/dafny/Binaries/Dafny.dll" verify $PROGRAM \
-        --solver-path "$SCRIPT_DIR/dafny/Binaries/z3" --allow-warnings --function-syntax:3 \
-        --plugin "$SCRIPT_DIR/mutdafny/bin/Debug/net8.0/mutdafny.dll","mut $pos $op $arg" 2>/dev/null)
-    else
-        output=$(dotnet "$SCRIPT_DIR/dafny/Binaries/Dafny.dll" verify $PROGRAM \
-        --solver-path "$SCRIPT_DIR/dafny/Binaries/z3" --allow-warnings \
-        --plugin "$SCRIPT_DIR/mutdafny/bin/Debug/net8.0/mutdafny.dll","mut $pos $op $arg" 2>/dev/null)
+    plugin_arg="mut $pos $op $arg"
+    if [[ $TARGET_ONLY == "yes" ]]; then
+        plugin_arg="mut-member ${URI:--} $METHOD $pos $op $arg"
     fi
+    output=$(dafny_run "$plugin_arg" 2>/dev/null)
     echo $output
 }
 
 multiple_mutation() {
     echo Applying $NUM_MUTS mutations to the program
-    output=$(dotnet "$SCRIPT_DIR/dafny/Binaries/Dafny.dll" verify $PROGRAM \
-        --solver-path "$SCRIPT_DIR/dafny/Binaries/z3" --allow-warnings \
-        --plugin "$SCRIPT_DIR/mutdafny/bin/Debug/net8.0/mutdafny.dll","mut $NUM_MUTS" 2>/dev/null)
+    output=$(dafny_run "mut $NUM_MUTS" 2>/dev/null)
     echo $output
 }
 
